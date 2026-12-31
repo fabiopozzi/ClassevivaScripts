@@ -9,7 +9,16 @@ class Session:
     base_url = "https://web.spaggiari.eu/rest/v1"
     login_url = base_url + "/auth/login/"
     timeout = 30
-    download_path = "/home/fabio/Nextcloud/Fauser/circolari25/"
+    web_url = "https://web.spaggiari.eu"
+    # cartella "circolari" accanto allo script, con una sottocartella per anno
+    download_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "circolari")
+    tipologie = ("Circolare", "Scuola/famiglia")
+    # header per il sito classico: None toglie quelli dell'app dalla richiesta
+    web_headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0",
+        "Content-Type": None,
+        "z-dev-apikey": None,
+    }
 
     def __init__(self, username: str = None, password: str = None):
         self.logged_in  = False
@@ -17,6 +26,7 @@ class Session:
         self.last_name  = None
         self.id         = None
         self.lista_circolari = None
+        self.url_bacheca = None
 
         self.username = username
         self.password = password
@@ -122,55 +132,93 @@ class Session:
         return True
 
     def circolari(self, verbose=False):
-        self.session.headers['z-auth-token'] = self.token
-        url_richiesta = self.base_url + "/teachers/" + self.id + "/noticeboard?fc=138037"
+        """
+        Legge dalla bacheca del sito classico (serve login_php) le comunicazioni
+        delle tipologie in self.tipologie, comprese quelle scadute.
+        L'API /rest/v1/teachers/{id}/noticeboard restituisce un elenco vuoto.
+        """
         r = self.session.get(
-            url=url_richiesta,
-            headers=self.session.headers,
+            url=self.web_url + "/scp/app/default/bacheca.php",
+            headers=self.web_headers,
             timeout=self.timeout
-        ).json()
-        self.lista_circolari = r['items']
+        )
+        r.raise_for_status()
+        # la pagina contiene l'indirizzo dell'API, con l'id dell'utente
+        m = re.search(r'"rest_path":("[^"]+")', r.text)
+        if m is None:
+            raise RuntimeError("indirizzo dell'API non trovato nella pagina della bacheca")
+        self.url_bacheca = self.web_url + json.loads(m.group(1))
+
+        r = self.session.get(
+            url=self.url_bacheca + "/communications",
+            headers=self.web_headers,
+            timeout=self.timeout
+        )
+        r.raise_for_status()
+        self.lista_circolari = [
+            c for c in r.json()['communications']
+            if c['tipologia_desc'] in self.tipologie
+        ]
 
         if verbose:
             for c in self.lista_circolari:
-                if c['cntCategory'] == 'Circolare':
-                    # print(c)
-                    print(f"{c['pubDT'].split('T')[0]} - {c['pubId']} - {c['cntTitle']}")
+                print(f"{c['pubblicazione'].split(' ')[0]} - {c['id']} - {c['titolo']}")
 
-    def download_circolare(self, pos_circolare):
-        circolare = self.lista_circolari[pos_circolare]
+    def download_circolare(self, circolare):
+        """
+        Scarica gli allegati non ancora presenti in download_path/<anno scolastico>/
+        :return: numero di allegati scaricati e numero di errori
+        :rtype: tuple
+        """
+        cartella = os.path.join(self.download_path, str(int(circolare['anno_scol'])))
+        os.makedirs(cartella, exist_ok=True)
+        scaricati = errori = 0
 
-        os.makedirs(self.download_path, exist_ok=True)
+        # il campo manca nelle comunicazioni senza allegati
+        allegati = circolare.get('attachment') or []
+        if len(allegati) != int(circolare.get('n_allegati') or 0):
+            print(f"ERRORE {circolare['titolo']}: elenco degli allegati incompleto")
+            errori += 1
 
-        url_lettura = f"{self.base_url}/teachers/{self.id}/noticeboard/read/CF/{circolare['pubId']}/101"
-        r = self.session.post(
-            url=url_lettura,
-            headers=self.session.headers,
-            timeout=self.timeout
-        )
-
-        for num_allegato, el in enumerate(circolare['attachments'], start=1):
+        for allegato in allegati:
             # il nome arriva dal server: tieni solo il nome del file, cosi' un
-            # nome tipo ../../altro.pdf non puo' scrivere fuori dalla cartella
-            nome_file = os.path.basename(el['fileName'])
-            if not nome_file:
-                print(f"allegato {num_allegato} di {circolare['cntTitle']} senza nome, saltato")
-                continue
-
-            filepath = os.path.join(self.download_path, nome_file)
+            # nome tipo ../../altro.pdf non puo' scrivere fuori dalla cartella.
+            # Gli id davanti distinguono allegati diversi con lo stesso nome
+            nome = os.path.basename(allegato['descrizione'] or "") or "allegato"
+            nome_file = f"{int(circolare['id'])}_{int(allegato['id'])}_{nome}"
+            filepath = os.path.join(cartella, nome_file)
             if os.path.exists(filepath):
-                print(f"circolare {circolare['cntTitle']} gia' scaricata")
                 continue
 
-            url_allegato = f"{self.base_url}/teachers/{self.id}/noticeboard/attach/CF/{circolare['pubId']}/{num_allegato}"
-            r = self.session.get(
-                url=url_allegato,
-                headers=self.session.headers,
-                timeout=self.timeout
-            )
-            print(f"Nuova circolare: {circolare['cntTitle']}")
-            with open(filepath, "wb") as f:
-                f.write(r.content)
+            url_allegato = (f"{self.url_bacheca}/attachments/{circolare['anno_scol']}"
+                            f"/{circolare['id']}/{allegato['id']}")
+            try:
+                r = self.session.get(
+                    url=url_allegato,
+                    headers=self.web_headers,
+                    timeout=self.timeout
+                )
+                r.raise_for_status()
+                # le pagine di errore o di login non hanno questo header
+                if not r.headers.get("Content-Disposition", "").startswith("attachment"):
+                    raise ValueError("la risposta non e' un allegato")
+                if not r.content:
+                    raise ValueError("allegato vuoto")
+
+                # scrive su un file temporaneo: un'interruzione a meta' non lascia
+                # un file incompleto che sembrerebbe gia' scaricato
+                with open(filepath + ".part", "wb") as f:
+                    f.write(r.content)
+                os.replace(filepath + ".part", filepath)
+            except (requests.RequestException, ValueError, OSError) as e:
+                print(f"ERRORE {circolare['titolo']} - {nome}: {e}")
+                errori += 1
+                continue
+
+            print(f"Scaricato: {circolare['titolo']} - {nome}")
+            scaricati += 1
+
+        return scaricati, errori
 
 
 def main():
@@ -180,18 +228,23 @@ def main():
         return 1
     if not s.login_php():
         return 1
-    s.imposta_colloquio('2026-04-14', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-04-21', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-04-28', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-05-05', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-05-12', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-05-19', 5, '12:10', '12:50')
-    s.imposta_colloquio('2026-05-26', 5, '12:10', '12:50')
-    #s.circolari(True)
-    #for i, c in enumerate(s.lista_circolari):
-    #     if c['cntCategory'] == 'Circolare':
-    #         s.download_circolare(i)
-    return 0
+    #s.imposta_colloquio('2026-10-30', 3, '10:00', '10:40')
+    #s.imposta_colloquio('2026-12-04', 3, '10:00', '10:40')
+    #s.imposta_colloquio('2026-12-11', 3, '10:00', '10:40')
+    #s.imposta_colloquio('2026-12-18', 3, '10:00', '10:40')
+
+    s.circolari()
+    if not s.lista_circolari:
+        print("nessuna circolare trovata: la bacheca potrebbe essere cambiata")
+        return 1
+
+    scaricati = errori = 0
+    for c in s.lista_circolari:
+        n, e = s.download_circolare(c)
+        scaricati += n
+        errori += e
+    print(f"{len(s.lista_circolari)} comunicazioni, {scaricati} allegati scaricati, {errori} errori")
+    return 1 if errori else 0
 
 
 if __name__ == "__main__":
